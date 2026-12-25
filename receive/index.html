@@ -21,6 +21,7 @@
 <div id="bar"><button id="start">Start camera</button></div>
 <div id="prog"><div id="fill"></div></div>
 <div id="status">Press Start, then aim at the flashing codes.</div>
+<div id="hud" style="padding:6px;color:#fc9;font-size:13px"></div>
 <div id="out"></div>
 
 <script src="zxing-reader.js"></script>
@@ -139,6 +140,19 @@ const canvas=document.createElement('canvas');
 canvas.width=SCAN; canvas.height=SCAN;
 const ctx=canvas.getContext('2d',{willReadFrequently:true});
 let busy=false;
+
+let sScans=0, sDecMs=0, sDet=0, sLastCount=0, sWinStart=performance.now();
+function report(){
+  const now=performance.now(), dt=(now-sWinStart)/1000;
+  if(dt<1) return;
+  const fps=(sScans/dt).toFixed(1);
+  const ms=sScans?(sDecMs/sScans).toFixed(0):'-';
+  const det=(sDet/dt).toFixed(1);
+  const newc=((decodedCount-sLastCount)/dt).toFixed(1);
+  $('hud').innerHTML=`decode ${fps}/s · ${ms}ms each · detections ${det}/s · <b>new chunks ${newc}/s</b> · ${decodedCount}/${K}`;
+  sScans=0; sDecMs=0; sDet=0; sLastCount=decodedCount; sWinStart=now;
+}
+
 async function scan(){
   if(!busy && v.readyState===v.HAVE_ENOUGH_DATA){
     busy=true;
@@ -146,12 +160,17 @@ async function scan(){
     const sx=(v.videoWidth-s)/2, sy=(v.videoHeight-s)/2;
     ctx.drawImage(v, sx,sy,s,s, 0,0,SCAN,SCAN);
     const img=ctx.getImageData(0,0,SCAN,SCAN);
+    const t0=performance.now();
     try{
       const results=await readFn(img, readOpts);
+      sDet+=results.length;
       for(const r of results){ if(r && r.bytes && r.bytes.length) handle(Uint8Array.from(r.bytes)); }
-    }catch(e){ /* ignore a bad frame */ }
+    }catch(e){}
+    sDecMs+=performance.now()-t0;
+    sScans++;
     busy=false;
   }
+  report();
   requestAnimationFrame(scan);
 }
 
