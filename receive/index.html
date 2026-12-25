@@ -26,9 +26,11 @@
 <div id="bar">
   <button id="start">Start camera</button>
   <select id="res"><option>720</option><option>1080</option><option selected>1440</option></select>
+  <select id="cfps"><option value="30">camera 30 fps</option><option value="60">camera 60 fps</option></select>
   <select id="how"><option value="">auto</option><option>luma</option><option>webgl</option><option>canvas-cpu</option><option>canvas-gpu</option></select>
   <button id="snap">Snapshot</button>
   <div><select id="cam" style="display:none"></select></div>
+  <div id="expBox" style="display:none">shutter <select id="exp"></select></div>
   <div id="zoomBox">zoom <input id="zoom" type="range" step="0.1"> <span id="zoomVal"></span></div>
 </div>
 <div id="prog"><div id="fill"></div></div>
@@ -219,7 +221,6 @@ async function grabLuma(){                     // camera's own pixels, no canvas
   const f=new VideoFrame(v,{timestamp:Math.round(performance.now()*1000)});
   try{
     const fmt=f.format||'';
-    lumaFormat=fmt||'unknown';
     const kind=/^(RGB|BGR)/.test(fmt)?'rgb':/P10$/.test(fmt)?'p10':/^(NV12|I4\d\dA?)$/.test(fmt)?'y':'';
     if(fmt && !kind) throw new Error('unsupported format');
     const r=f.visibleRect, w=r.width&~1, h=r.height&~1;
@@ -234,7 +235,6 @@ async function grabLuma(){                     // camera's own pixels, no canvas
     }
   } finally { f.close(); }
 }
-let lumaFormat='', lumaError='';
 /* WebGL: the graphics chip turns the frame into brightness and packs 4 pixels into 1,
    so only a quarter of the data has to be copied back. Works even when luma can't. */
 let glx=null;
@@ -288,7 +288,7 @@ let forcedFailed=false, wantPic=false;
 let RES=1440, methods=[], method=null;
 const TRIES=5;
 function resetMethods(){
-  method=null; lumaFormat=lumaError='';
+  method=null; 
   methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas-cpu',grab:canvasGrabber(true),ms:[]},{name:'canvas-gpu',grab:canvasGrabber(false),ms:[]}];
   if(typeof VideoFrame!=='undefined') methods.unshift({name:'luma',grab:grabLuma,ms:[]});
   const only=methods.filter(m=>m.name===$('how').value);
@@ -306,10 +306,8 @@ async function grab(){
   let shot;
   try{ shot=await m.grab(); if(!method && looksBlank(shot)) throw new Error('blank'); }
   catch(e){
-    console.warn('capture method failed:',m.name,e);
-    if(m.name==='luma') lumaError=`${e.name}: ${e.message}`.slice(0,120);
     m.fails=(m.fails||0)+1;
-    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length){ const e=lumaError; forcedFailed=true; resetMethods(); lumaError=e; } }
+    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length){ forcedFailed=true; resetMethods(); } }
     pickMethod(); return null;
   }
   const ms=performance.now()-t0; sCapMs+=ms; sCaps++;
@@ -325,6 +323,8 @@ function pickMethod(){
 /* ===== stats HUD ===== */
 let sScans=0, sCaps=0, sCapMs=0, sDecMs=0, sDet=0, sLastSeeds=0, sWinStart=performance.now();
 let scanSize='', focusMin=0;
+let sFrames=0;
+function camFps(){ return (sFrames/((performance.now()-sWinStart)/1000)).toFixed(0); }   // measured, not just requested
 function report(){
   const now=performance.now(), dt=(now-sWinStart)/1000;
   if(dt<1) return;
@@ -333,10 +333,9 @@ function report(){
         kbs=(Math.max(0,seenSeeds.size-sLastSeeds)*CS/1000/dt).toFixed(1);
   const how=method ? method.name+' ('+methods.map(m=>`${m.name} ${m.med.toFixed(0)}`).join(', ')+')' : 'testing…';
   $('hud').innerHTML=`scans ${(sScans/dt).toFixed(1)}/s · capture ${cap}ms · decode ${ms}ms · <b>codes per scan ${per}</b> · <b>new data ${kbs} KB/s</b>`+
-    `<br>camera ${v.videoWidth}×${v.videoHeight} · scanned at ${scanSize} · ${how}`+
-    (typeof VideoFrame==='undefined'?'<br>luma: not available in this browser':lumaFormat?`<br>luma format ${lumaFormat}`:'')+
+    `<br>camera ${v.videoWidth}×${v.videoHeight} @ ${camFps()} fps · scanned at ${scanSize} · ${how}`+
     (focusMin?`<br>lens can't focus closer than ${Math.round(focusMin*100)} cm`:'');
-  if(lumaError) $('hud').append(` · luma failed — ${lumaError}`);
+  sFrames=0;
   sScans=sCaps=sCapMs=sDecMs=sDet=0; sLastSeeds=seenSeeds.size; sWinStart=now;
 }
 
@@ -356,7 +355,7 @@ function stopScan(msg){
 /* called for each new camera frame, so the same picture is never scanned twice */
 function watchFrames(id){
   const next=()=>v.requestVideoFrameCallback ? v.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
-  function tick(){ if(id!==run||!scanning) return; fresh=true; pump(); next(); }
+  function tick(){ if(id!==run||!scanning) return; sFrames++; fresh=true; pump(); next(); }
   next();
 }
 async function pump(){
@@ -398,7 +397,7 @@ function showPic(r){
 let camId='', zoom=0;
 try{ camId=localStorage.getItem('qr-cam')||''; }catch(e){}
 function videoConstraints(){
-  const c={ width:{ideal:RES===1440?1920:Math.round(RES*16/9)}, height:{ideal:RES}, frameRate:{ideal:30,max:30} };
+  const c={ width:{ideal:RES===1440?1920:Math.round(RES*16/9)}, height:{ideal:RES}, frameRate:{ideal:+$('cfps').value,max:+$('cfps').value} };
   if(camId) c.deviceId={exact:camId}; else c.facingMode='environment';
   return c;
 }
@@ -409,6 +408,15 @@ async function setupControls(track){
   $('cam').style.display=all.length>1?'':'none';
   const caps=track.getCapabilities?track.getCapabilities():{};
   focusMin=(caps.focusDistance&&caps.focusDistance.min>0&&caps.focusDistance.min<2)?caps.focusDistance.min:0;
+  // manual shutter: only appears if the browser really offers it (exposureTime is in units of 0.1 ms)
+  const et=caps.exposureTime, okExp=et&&et.max>et.min&&(caps.exposureMode||[]).includes('manual');
+  $('expBox').style.display=okExp?'block':'none';
+  if(okExp){
+    const keep=$('exp').value;
+    $('exp').replaceChildren(new Option('auto',''),...[60,125,250,500,1000].filter(d=>1e4/d>=et.min&&1e4/d<=et.max).map(d=>new Option('1/'+d,d)));
+    $('exp').value=keep; if($('exp').selectedIndex<0) $('exp').value='';
+    if($('exp').value) applyZoom();
+  }
   const z=caps.zoom;
   $('zoomBox').style.display=(z&&z.max>z.min)?'block':'none';
   if(z&&z.max>z.min){
@@ -420,7 +428,9 @@ async function setupControls(track){
 }
 function applyZoom(){
   const t=v.srcObject&&v.srcObject.getVideoTracks()[0]; if(!t) return;
-  t.applyConstraints({...videoConstraints(),advanced:[{zoom}]}).catch(e=>console.warn('zoom',e));
+  const a={}; if(zoom) a.zoom=zoom;
+  if($('expBox').style.display!=='none') Object.assign(a,$('exp').value?{exposureMode:'manual',exposureTime:1e4/$('exp').value}:{exposureMode:'continuous'});
+  t.applyConstraints({...videoConstraints(),advanced:[a]}).catch(e=>console.warn('zoom',e));
 }
 let starting=false;
 async function startScan(){
@@ -448,6 +458,8 @@ async function startScan(){
 function restart(){ if(scanning){ stopScan(); startScan(); } }
 
 $('how').onchange=restart;
+$('cfps').onchange=restart;
+$('exp').onchange=applyZoom;
 $('snap').onclick=()=>{ if(scanning) wantPic=true; else $('status').textContent='Start the camera first, then tap Snapshot.'; };
 $('res').onchange=()=>{ RES=+$('res').value; restart(); };
 $('cam').onchange=()=>{ camId=$('cam').value; zoom=0; try{localStorage.setItem('qr-cam',camId);}catch(e){} restart(); };
