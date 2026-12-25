@@ -16,7 +16,6 @@
   #fill{height:100%;width:0;background:#3c9}
   #hud{padding:6px;color:#fc9;font-size:13px}
   #out a{color:#9cf;font-size:18px;display:inline-block;margin:12px;word-break:break-all}
-  #shot canvas{max-width:100%}
   .ok{color:#3c9}.warn{color:#f99}
 </style>
 </head>
@@ -27,17 +26,13 @@
   <button id="start">Start camera</button>
   <select id="res"><option>720</option><option>1080</option><option selected>1440</option></select>
   <select id="cfps"><option value="30">camera 30 fps</option><option value="60">camera 60 fps</option></select>
-  <select id="how"><option value="">auto</option><option>luma</option><option>webgl</option><option>canvas-cpu</option><option>canvas-gpu</option></select>
-  <button id="snap">Snapshot</button>
   <div><select id="cam" style="display:none"></select></div>
-  <div id="expBox" style="display:none">shutter <select id="exp"></select></div>
   <div id="zoomBox">zoom <input id="zoom" type="range" step="0.1"> <span id="zoomVal"></span></div>
 </div>
 <div id="prog"><div id="fill"></div></div>
-<div id="status">Press Start, then fill the picture with the codes. Hold the phone sideways for wide layouts.</div>
+<div id="status">Press Start, then fill the picture with the codes. Hold the phone sideways.</div>
 <div id="hud"></div>
 <div id="out"></div>
-<div id="shot"></div>
 
 <script src="zxing-reader.js"></script>
 <script>
@@ -162,20 +157,12 @@ function decoderSetup(self, base){
       const y=new Uint8Array(m.buf,m.offset), w=m.w, h=m.h;
       if(!rgba || rgba.length!==w*h*4) rgba=new Uint8ClampedArray(w*h*4);
       const out=new Uint32Array(rgba.buffer);
-      for(let r=0,o=0;r<h;r++){
-        let i=r*m.stride;
-        if(m.kind==='rgb')      for(let c=0;c<w;c++,i+=4) out[o++]=0xFF000000|(y[i+1]*0x010101);                       // green ~ brightness
-        else if(m.kind==='p10') for(let c=0;c<w;c++,i+=2) out[o++]=0xFF000000|((((y[i]>>2)|(y[i+1]<<6))&255)*0x010101); // 10-bit -> 8-bit
-        else                    for(let c=0;c<w;c++) out[o++]=0xFF000000|(y[i++]*0x010101);
-      }
+      for(let r=0,o=0;r<h;r++){ let i=r*m.stride; for(let c=0;c<w;c++) out[o++]=0xFF000000|(y[i++]*0x010101); }
       img=new ImageData(rgba,w,h);
     } else img=new ImageData(new Uint8ClampedArray(m.buf),m.w,m.h);
     const res=await readFn(img,readOpts), packets=[];
     for(const r of res) if(r && r.bytes && r.bytes.length) packets.push(Uint8Array.from(r.bytes));
-    const out={ packets, ms:performance.now()-t0 };
-    if(m.want){ out.pic=img.data.slice().buffer; out.w=m.w; out.h=m.h;
-      out.marks=res.filter(r=>r&&r.bytes&&r.bytes.length&&r.position).map(r=>['topLeft','topRight','bottomRight','bottomLeft'].map(k=>[r.position[k].x,r.position[k].y])); }
-    return out;
+    return { packets, ms:performance.now()-t0 };
   };
 }
 
@@ -206,33 +193,23 @@ const decodersReady=(async()=>{
   catch(e){ console.warn('workers unavailable, decoding on main thread',e); decoders=[mainThreadDecoder()]; }
 })();
 
-/* ===== capture: several ways to get pixels; the fastest on THIS phone wins ===== */
-function canvasGrabber(readBack){
-  const c=document.createElement('canvas'); let ctx=null;
-  return async()=>{
-    const vw=v.videoWidth, vh=v.videoHeight, k=Math.min(1,RES/Math.min(vw,vh));   // never enlarge
-    const w=Math.round(vw*k), h=Math.round(vh*k);
-    if(c.width!==w||c.height!==h||!ctx){ c.width=w; c.height=h; ctx=c.getContext('2d',{willReadFrequently:readBack,alpha:false}); }
-    ctx.drawImage(v,0,0,w,h);
-    return { buf:ctx.getImageData(0,0,w,h).data.buffer, w, h };
-  };
+/* ===== capture: three ways to get pixels; the fastest on this phone is used ===== */
+let cctx=null;
+async function grabCanvas(){
+  const vw=v.videoWidth, vh=v.videoHeight, k=Math.min(1,RES/Math.min(vw,vh));   // never enlarge
+  const w=Math.round(vw*k), h=Math.round(vh*k);
+  if(!cctx) cctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true,alpha:false});
+  const c=cctx.canvas; if(c.width!==w||c.height!==h){ c.width=w; c.height=h; }
+  cctx.drawImage(v,0,0,w,h);
+  return { buf:cctx.getImageData(0,0,w,h).data.buffer, w, h };
 }
-async function grabLuma(){                     // camera's own pixels, no canvas involved
+async function grabLuma(){                     // camera's own brightness data, no conversion at all
   const f=new VideoFrame(v,{timestamp:Math.round(performance.now()*1000)});
   try{
-    const fmt=f.format||'';
-    const kind=/^(RGB|BGR)/.test(fmt)?'rgb':/P10$/.test(fmt)?'p10':/^(NV12|I4\d\dA?)$/.test(fmt)?'y':'';
-    if(fmt && !kind) throw new Error('unsupported format');
-    const r=f.visibleRect, w=r.width&~1, h=r.height&~1;
-    const x=r.x&~1, y=r.y&~1;
-    const copy=async o=>{ const buf=new ArrayBuffer(f.allocationSize(o)); return {buf,p:(await f.copyTo(buf,o))[0]}; };
-    const rect={x,y,width:w,height:h}, base={w,h,kind:kind||'rgb'};
-    if(!fmt){ const c=await copy({rect,format:'RGBA'}); return {...base,buf:c.buf,offset:c.p.offset,stride:c.p.stride}; }
-    try{ const c=await copy({rect}); return {...base,buf:c.buf,offset:c.p.offset,stride:c.p.stride}; }
-    catch(e){                                  // cropping refused: copy the frame as it comes
-      const c=await copy({});
-      return {...base,buf:c.buf,stride:c.p.stride,offset:c.p.offset};
-    }
+    if(!/^(NV12|I4\d\dA?)$/.test(f.format||'')) throw new Error('no brightness plane');
+    const r=f.visibleRect, w=r.width&~1, h=r.height&~1, rect={x:r.x&~1,y:r.y&~1,width:w,height:h};
+    const buf=new ArrayBuffer(f.allocationSize({rect})), plane=(await f.copyTo(buf,{rect}))[0];
+    return { buf, w, h, offset:plane.offset, stride:plane.stride };
   } finally { f.close(); }
 }
 /* WebGL: the graphics chip turns the frame into brightness and packs 4 pixels into 1,
@@ -282,17 +259,14 @@ async function grabWebGL(){
   gl.readPixels(0,0,w/4,h,gl.RGBA,gl.UNSIGNED_BYTE,px);
   const err=gl.getError();
   if(err||gl.isContextLost()){ glx=null; throw new Error('WebGL error '+err); }
-  return { buf:px.buffer, w, h, kind:'y', offset:0, stride:w };
+  return { buf:px.buffer, w, h, offset:0, stride:w };
 }
-let forcedFailed=false, wantPic=false;
 let RES=1440, methods=[], method=null;
 const TRIES=5;
 function resetMethods(){
   method=null; 
-  methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas-cpu',grab:canvasGrabber(true),ms:[]},{name:'canvas-gpu',grab:canvasGrabber(false),ms:[]}];
+  methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas',grab:grabCanvas,ms:[]}];
   if(typeof VideoFrame!=='undefined') methods.unshift({name:'luma',grab:grabLuma,ms:[]});
-  const only=methods.filter(m=>m.name===$('how').value);
-  if(only.length && !forcedFailed) methods=only;
 }
 const median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
 function looksBlank(m){                        // some browsers hand back empty pixels instead of an error
@@ -307,7 +281,7 @@ async function grab(){
   try{ shot=await m.grab(); if(!method && looksBlank(shot)) throw new Error('blank'); }
   catch(e){
     m.fails=(m.fails||0)+1;
-    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length){ forcedFailed=true; resetMethods(); } }
+    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length)resetMethods(); }
     pickMethod(); return null;
   }
   const ms=performance.now()-t0; sCapMs+=ms; sCaps++;
@@ -322,15 +296,8 @@ function pickMethod(){
 
 /* ===== stats HUD ===== */
 let sScans=0, sCaps=0, sCapMs=0, sDecMs=0, sDet=0, sLastSeeds=0, sWinStart=performance.now();
-let scanSize='', focusMin=0;
+let focusMin=0;
 let sFrames=0;
-function lensName(){                           // what the browser says is really in use, not what was picked
-  const t=v.srcObject&&v.srcObject.getVideoTracks()[0]; if(!t) return '';
-  const z=t.getSettings().zoom;
-  const e=document.createElement('i'); e.textContent=(t.label||'camera')+(z?` · zoom ${z.toFixed(1)}×`:'')+(lensNote?` · ${lensNote}`:'');
-  return e.innerHTML;
-}
-let lensNote='';
 function camFps(){ return (sFrames/((performance.now()-sWinStart)/1000)).toFixed(0); }   // measured, not just requested
 function report(){
   const now=performance.now(), dt=(now-sWinStart)/1000;
@@ -338,10 +305,8 @@ function report(){
   const cap=sCaps?(sCapMs/sCaps).toFixed(0):'-', ms=sScans?(sDecMs/sScans).toFixed(0):'-';
   const per=sScans?(sDet/sScans).toFixed(1):'-',
         kbs=(Math.max(0,seenSeeds.size-sLastSeeds)*CS/1000/dt).toFixed(1);
-  const how=method ? method.name+' ('+methods.map(m=>`${m.name} ${m.med.toFixed(0)}`).join(', ')+')' : 'testing…';
   $('hud').innerHTML=`scans ${(sScans/dt).toFixed(1)}/s · capture ${cap}ms · decode ${ms}ms · <b>codes per scan ${per}</b> · <b>new data ${kbs} KB/s</b>`+
-    `<br><b>${lensName()}</b>`+
-    `<br>camera ${v.videoWidth}×${v.videoHeight} @ ${camFps()} fps · scanned at ${scanSize} · ${how}`+
+    `<br>camera ${v.videoWidth}×${v.videoHeight} @ ${camFps()} fps · via ${method?method.name:'…'}`+
     (focusMin?`<br>lens can't focus closer than ${Math.round(focusMin*100)} cm`:'');
   sFrames=0;
   sScans=sCaps=sCapMs=sDecMs=sDet=0; sLastSeeds=seenSeeds.size; sWinStart=now;
@@ -374,31 +339,18 @@ async function pump(){
   let shot=null;
   try{ shot=await grab(); } finally { grabbing=false; }
   if(!shot || id!==run){ d.busy=false; return; }
-  if(wantPic){ shot.want=true; wantPic=false; }
-  scanSize=shot.w+'×'+shot.h;
   d.run(shot,[shot.buf]).then(r=>{
     d.busy=false;
     if(id!==run) return;
     if(r.err) console.warn('decode',r.err);
     sDecMs+=r.ms; sScans++; sDet+=r.packets.length;
     if(r.packets.length) lastHit=performance.now();
-    if(r.pic) showPic(r);
     for(const p of r.packets) handle(p);
     if(done){ stopScan(); const s=(performance.now()-tFirst)/1000;
       $('hud').textContent=`took ${s.toFixed(1)}s · average ${(containerLen/1000/s).toFixed(1)} KB/s · camera off`; return; }
     pump();
   }).catch(e=>{ d.busy=false; console.warn('decode',e); });
   pump();
-}
-
-/* Snapshot: the exact picture that was scanned, with every code that was read outlined in green */
-function showPic(r){
-  const c=document.createElement('canvas'); c.width=r.w; c.height=r.h;
-  const x=c.getContext('2d'); x.putImageData(new ImageData(new Uint8ClampedArray(r.pic),r.w,r.h),0,0);
-  x.strokeStyle='#0f0'; x.lineWidth=8;
-  for(const m of r.marks){ x.beginPath(); m.forEach(([a,b],i)=>i?x.lineTo(a,b):x.moveTo(a,b)); x.closePath(); x.stroke(); }
-  const t=document.createElement('div'); t.textContent=`Snapshot: ${r.marks.length} codes read (green)`;
-  $('shot').replaceChildren(t,c);
 }
 
 /* ===== camera ===== */
@@ -416,15 +368,6 @@ async function setupControls(track){
   $('cam').style.display=all.length>1?'':'none';
   const caps=track.getCapabilities?track.getCapabilities():{};
   focusMin=(caps.focusDistance&&caps.focusDistance.min>0&&caps.focusDistance.min<2)?caps.focusDistance.min:0;
-  // manual shutter: only appears if the browser really offers it (exposureTime is in units of 0.1 ms)
-  const et=caps.exposureTime, okExp=et&&et.max>et.min&&(caps.exposureMode||[]).includes('manual');
-  $('expBox').style.display=okExp?'block':'none';
-  if(okExp){
-    const keep=$('exp').value;
-    $('exp').replaceChildren(new Option('auto',''),...[60,125,250,500,1000].filter(d=>1e4/d>=et.min&&1e4/d<=et.max).map(d=>new Option('1/'+d,d)));
-    $('exp').value=keep; if($('exp').selectedIndex<0) $('exp').value='';
-    if($('exp').value) applyZoom();
-  }
   const z=caps.zoom;
   $('zoomBox').style.display=(z&&z.max>z.min)?'block':'none';
   if(z&&z.max>z.min){
@@ -437,24 +380,22 @@ async function setupControls(track){
 }
 function applyZoom(){
   const t=v.srcObject&&v.srcObject.getVideoTracks()[0]; if(!t) return;
-  const a={}; if(zoom) a.zoom=zoom;
-  if($('expBox').style.display!=='none') Object.assign(a,$('exp').value?{exposureMode:'manual',exposureTime:1e4/$('exp').value}:{exposureMode:'continuous'});
-  t.applyConstraints({...videoConstraints(),advanced:[a]}).catch(e=>console.warn('zoom',e));
+  t.applyConstraints({...videoConstraints(),advanced:[{zoom}]}).catch(e=>console.warn('zoom',e));
 }
 let starting=false;
 async function startScan(){
   if(starting) return;
-  starting=true; lensNote='';
+  starting=true;
   try{
     let stream;
     try{ stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
     catch(e){ if(!camId||e.name==='NotAllowedError') throw e;      // remembered lens is gone
-              camId=''; lensNote='chosen lens refused, using default'; stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
+              camId=''; stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
     v.srcObject=stream;
     await v.play();
     await decodersReady;
     try{ await setupControls(stream.getVideoTracks()[0]); }catch(e){ console.warn('controls',e); }
-    forcedFailed=false; resetMethods();
+    resetMethods();
     scanning=true; run++; fresh=false; lastHit=performance.now();
     $('start').textContent='Stop';
     clearInterval(ticker);
@@ -466,10 +407,7 @@ async function startScan(){
 }
 function restart(){ if(scanning){ stopScan(); startScan(); } }
 
-$('how').onchange=restart;
 $('cfps').onchange=restart;
-$('exp').onchange=applyZoom;
-$('snap').onclick=()=>{ if(scanning) wantPic=true; else $('status').textContent='Start the camera first, then tap Snapshot.'; };
 $('res').onchange=()=>{ RES=+$('res').value; restart(); };
 $('cam').onchange=()=>{ camId=$('cam').value; zoom=0; try{localStorage.setItem('qr-cam',camId);}catch(e){} restart(); };
 $('zoom').oninput=()=>{ zoom=+$('zoom').value; $('zoomVal').textContent=zoom.toFixed(1)+'×'; };
