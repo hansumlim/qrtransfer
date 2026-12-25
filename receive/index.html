@@ -6,8 +6,8 @@
 <title>QR Receiver</title>
 <style>
   body{margin:0;background:#111;color:#eee;font:15px system-ui,sans-serif;text-align:center}
-  /* square preview = exactly the area that gets scanned */
-  video{width:min(100%,60vh);aspect-ratio:1;background:#000;object-fit:cover}
+  /* the whole camera picture is shown, and the whole picture is scanned */
+  video{display:block;margin:0 auto;max-width:100%;max-height:70vh;background:#000}
   #bar{padding:10px}
   button{padding:12px 22px;font-size:16px;margin:4px;cursor:pointer}
   select{font-size:16px;padding:6px;margin:4px;max-width:60%}
@@ -29,7 +29,7 @@
   <div id="zoomBox">zoom <input id="zoom" type="range" step="0.1"> <span id="zoomVal"></span></div>
 </div>
 <div id="prog"><div id="fill"></div></div>
-<div id="status">Press Start, then aim at the flashing codes.</div>
+<div id="status">Press Start, then fill the picture with the codes. Hold the phone sideways for wide layouts.</div>
 <div id="hud"></div>
 <div id="out"></div>
 
@@ -197,15 +197,15 @@ const decodersReady=(async()=>{
   catch(e){ console.warn('workers unavailable, decoding on main thread',e); decoders=[mainThreadDecoder()]; }
 })();
 
-/* ===== capture: three ways to get pixels; the fastest on THIS phone wins ===== */
-function square(w,h){ const s=Math.min(w,h)&~1; return {s, x:((w-s)/2)&~1, y:((h-s)/2)&~1}; }
+/* ===== capture: several ways to get pixels; the fastest on THIS phone wins ===== */
 function canvasGrabber(readBack){
   const c=document.createElement('canvas'); let ctx=null;
   return async()=>{
-    const q=square(v.videoWidth,v.videoHeight), n=Math.min(q.s,RES);   // never enlarge
-    if(c.width!==n||!ctx){ c.width=c.height=n; ctx=c.getContext('2d',{willReadFrequently:readBack,alpha:false}); }
-    ctx.drawImage(v,q.x,q.y,q.s,q.s,0,0,n,n);
-    return { buf:ctx.getImageData(0,0,n,n).data.buffer, w:n, h:n };
+    const vw=v.videoWidth, vh=v.videoHeight, k=Math.min(1,RES/Math.min(vw,vh));   // never enlarge
+    const w=Math.round(vw*k), h=Math.round(vh*k);
+    if(c.width!==w||c.height!==h||!ctx){ c.width=w; c.height=h; ctx=c.getContext('2d',{willReadFrequently:readBack,alpha:false}); }
+    ctx.drawImage(v,0,0,w,h);
+    return { buf:ctx.getImageData(0,0,w,h).data.buffer, w, h };
   };
 }
 async function grabLuma(){                     // camera's own pixels, no canvas involved
@@ -215,24 +215,73 @@ async function grabLuma(){                     // camera's own pixels, no canvas
     lumaFormat=fmt||'unknown';
     const kind=/^(RGB|BGR)/.test(fmt)?'rgb':/P10$/.test(fmt)?'p10':/^(NV12|I4\d\dA?)$/.test(fmt)?'y':'';
     if(fmt && !kind) throw new Error('unsupported format');
-    const r=f.visibleRect, q=square(r.width,r.height);
-    const x=(r.x+q.x)&~1, y=(r.y+q.y)&~1, bpp={rgb:4,p10:2,y:1}[kind||'rgb'];
+    const r=f.visibleRect, w=r.width&~1, h=r.height&~1;
+    const x=r.x&~1, y=r.y&~1;
     const copy=async o=>{ const buf=new ArrayBuffer(f.allocationSize(o)); return {buf,p:(await f.copyTo(buf,o))[0]}; };
-    const rect={x,y,width:q.s,height:q.s}, base={w:q.s,h:q.s,kind:kind||'rgb'};
+    const rect={x,y,width:w,height:h}, base={w,h,kind:kind||'rgb'};
     if(!fmt){ const c=await copy({rect,format:'RGBA'}); return {...base,buf:c.buf,offset:c.p.offset,stride:c.p.stride}; }
     try{ const c=await copy({rect}); return {...base,buf:c.buf,offset:c.p.offset,stride:c.p.stride}; }
-    catch(e){                                  // cropping refused: copy everything and crop ourselves
+    catch(e){                                  // cropping refused: copy the frame as it comes
       const c=await copy({});
-      return {...base,buf:c.buf,stride:c.p.stride,offset:c.p.offset+(y-r.y)*c.p.stride+(x-r.x)*bpp};
+      return {...base,buf:c.buf,stride:c.p.stride,offset:c.p.offset};
     }
   } finally { f.close(); }
 }
 let lumaFormat='', lumaError='';
+/* WebGL: the graphics chip turns the frame into brightness and packs 4 pixels into 1,
+   so only a quarter of the data has to be copied back. Works even when luma can't. */
+let glx=null;
+function glSetup(){
+  const c=document.createElement('canvas');
+  const gl=c.getContext('webgl',{alpha:true,antialias:false,depth:false,stencil:false,powerPreference:'high-performance'});
+  if(!gl) throw new Error('no WebGL');
+  const sh=(type,src)=>{ const s=gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  const pr=gl.createProgram();
+  gl.attachShader(pr,sh(gl.VERTEX_SHADER,'attribute vec2 p; void main(){ gl_Position=vec4(p,0.,1.); }'));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,`precision highp float;
+    uniform sampler2D t; uniform vec2 size;
+    float Y(float i){ vec2 q=vec2((floor(gl_FragCoord.x)*4.+i+.5)/size.x, gl_FragCoord.y/size.y);
+      return dot(texture2D(t,q).rgb, vec3(.299,.587,.114)); }
+    void main(){ gl_FragColor=vec4(Y(0.),Y(1.),Y(2.),Y(3.)); }`));
+  gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS)) throw new Error('WebGL link');
+  gl.useProgram(pr);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(pr,'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  const tex=()=>{ const t=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
+    for(const [k,x] of [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],
+                        [gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D,k,x);
+    return t; };
+  const out=tex(), src=tex();
+  gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,out,0);
+  return { gl, out, src, size:gl.getUniformLocation(pr,'size'), w:0, h:0 };
+}
+async function grabWebGL(){
+  if(!glx || glx.gl.isContextLost()) glx=glSetup();
+  const {gl}=glx, vw=v.videoWidth, vh=v.videoHeight, k=Math.min(1,RES/Math.min(vw,vh));
+  const w=Math.floor(vw*k/4)*4, h=Math.floor(vh*k);
+  if(glx.w!==w||glx.h!==h){
+    gl.bindTexture(gl.TEXTURE_2D,glx.out);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w/4,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    gl.viewport(0,0,w/4,h); gl.uniform2f(glx.size,w,h); glx.w=w; glx.h=h;
+  }
+  gl.bindTexture(gl.TEXTURE_2D,glx.src);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,v);
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  const px=new Uint8Array(w*h);
+  gl.readPixels(0,0,w/4,h,gl.RGBA,gl.UNSIGNED_BYTE,px);
+  const err=gl.getError();
+  if(err||gl.isContextLost()){ glx=null; throw new Error('WebGL error '+err); }
+  return { buf:px.buffer, w, h, kind:'y', offset:0, stride:w };
+}
 let RES=1440, methods=[], method=null;
 const TRIES=5;
 function resetMethods(){
   method=null; lumaFormat=lumaError='';
-  methods=[{name:'canvas-cpu',grab:canvasGrabber(true),ms:[]},{name:'canvas-gpu',grab:canvasGrabber(false),ms:[]}];
+  methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas-cpu',grab:canvasGrabber(true),ms:[]},{name:'canvas-gpu',grab:canvasGrabber(false),ms:[]}];
   if(typeof VideoFrame!=='undefined') methods.unshift({name:'luma',grab:grabLuma,ms:[]});
 }
 const median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
@@ -265,7 +314,7 @@ function pickMethod(){
 
 /* ===== stats HUD ===== */
 let sScans=0, sCaps=0, sCapMs=0, sDecMs=0, sDet=0, sLastSeeds=0, sWinStart=performance.now();
-let scanSize=0, focusMin=0;
+let scanSize='', focusMin=0;
 function report(){
   const now=performance.now(), dt=(now-sWinStart)/1000;
   if(dt<1) return;
@@ -274,7 +323,7 @@ function report(){
         kbs=(Math.max(0,seenSeeds.size-sLastSeeds)*CS/1000/dt).toFixed(1);
   const how=method ? method.name+' ('+methods.map(m=>`${m.name} ${m.med.toFixed(0)}`).join(', ')+')' : 'testing…';
   $('hud').innerHTML=`scans ${(sScans/dt).toFixed(1)}/s · capture ${cap}ms · decode ${ms}ms · <b>codes per scan ${per}</b> · <b>new data ${kbs} KB/s</b>`+
-    `<br>camera ${v.videoWidth}×${v.videoHeight} · scanning ${scanSize}px · ${how}`+
+    `<br>camera ${v.videoWidth}×${v.videoHeight} · scanned at ${scanSize} · ${how}`+
     (typeof VideoFrame==='undefined'?'<br>luma: not available in this browser':lumaFormat?`<br>luma format ${lumaFormat}`:'')+
     (focusMin?`<br>lens can't focus closer than ${Math.round(focusMin*100)} cm`:'');
   if(lumaError) $('hud').append(` · luma failed — ${lumaError}`);
@@ -308,7 +357,7 @@ async function pump(){
   let shot=null;
   try{ shot=await grab(); } finally { grabbing=false; }
   if(!shot || id!==run){ d.busy=false; return; }
-  scanSize=shot.w;
+  scanSize=shot.w+'×'+shot.h;
   d.run(shot,[shot.buf]).then(r=>{
     d.busy=false;
     if(id!==run) return;
