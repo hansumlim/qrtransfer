@@ -137,7 +137,7 @@ const overrides = { locateFile:(path,prefix)=> path.endsWith('.wasm') ? 'zxing_r
 if (Z.prepareZXingModule) Z.prepareZXingModule({ overrides, fireImmediately:true });
 else if (Z.setZXingModuleOverrides) Z.setZXingModuleOverrides(overrides);
 const readFn = Z.readBarcodes || Z.readBarcodesFromImageData;
-const readOpts = { formats:['QRCode'], tryHarder:false, maxNumberOfSymbols:12, maxSymbols:12 };
+const readOpts = { formats:['QRCode'], tryHarder:false, maxNumberOfSymbols:20, maxSymbols:20 };
 
 /* ===== capture canvas + stats HUD ===== */
 let SCAN=1440;
