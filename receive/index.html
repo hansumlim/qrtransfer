@@ -138,7 +138,7 @@ const readFn = Z.readBarcodes || Z.readBarcodesFromImageData;
 const readOpts = { formats:['QRCode'], tryHarder:false, maxNumberOfSymbols:12, maxSymbols:12 };
 
 /* ---- scan: center square, ZXing finds every code in the frame ---- */
-let SCAN=720;
+let SCAN=1440;                       // 3x3 grid; set the box to match
 const canvas=document.createElement('canvas');
 canvas.width=SCAN; canvas.height=SCAN;
 const ctx=canvas.getContext('2d',{willReadFrequently:true});
@@ -149,43 +149,74 @@ let sScans=0, sCapMs=0, sDecMs=0, sDet=0, sLastCount=0, sWinStart=performance.no
 function report(){
   const now=performance.now(), dt=(now-sWinStart)/1000;
   if(dt<1) return;
-  const fps =(sScans/dt).toFixed(1);
-  const cap =sScans?(sCapMs/sScans).toFixed(0):'-';
-  const ms  =sScans?(sDecMs/sScans).toFixed(0):'-';
-  const det =(sDet/dt).toFixed(1);
+  const fps=(sScans/dt).toFixed(1);
+  const cap=sScans?(sCapMs/sScans).toFixed(0):'-';
+  const ms=sScans?(sDecMs/sScans).toFixed(0):'-';
+  const det=(sDet/dt).toFixed(1);
   const newc=((decodedCount-sLastCount)/dt).toFixed(1);
   $('hud').innerHTML=`decode ${fps}/s · capture ${cap}ms · decode ${ms}ms · detections ${det}/s · <b>new chunks ${newc}/s</b> · ${decodedCount}/${K}`;
   sScans=0; sCapMs=0; sDecMs=0; sDet=0; sLastCount=decodedCount; sWinStart=now;
 }
 
+// scan control
+let scanning=false, rafId=null, lastHit=0;
+const IDLE_MS=5000;
+
+function stopScan(msg){
+  scanning=false;
+  if(rafId){ cancelAnimationFrame(rafId); rafId=null; }
+  if(v.srcObject){ v.srcObject.getTracks().forEach(t=>t.stop()); v.srcObject=null; }  // camera off
+  $('start').style.display='inline-block';
+  $('start').disabled = done;
+  $('start').textContent = done ? 'Done' : 'Resume';
+  if(msg) $('status').innerHTML=msg;
+}
+
 async function scan(){
+  if(!scanning) return;
   if(!busy && v.readyState===v.HAVE_ENOUGH_DATA){
     busy=true;
-
-    // --- capture (timed) ---
     const c0=performance.now();
     const s=Math.min(v.videoWidth,v.videoHeight);
     const sx=(v.videoWidth-s)/2, sy=(v.videoHeight-s)/2;
     ctx.drawImage(v, sx,sy,s,s, 0,0,SCAN,SCAN);
     const img=ctx.getImageData(0,0,SCAN,SCAN);
-    sCapMs += performance.now()-c0;
-
-    // --- decode (timed) ---
+    sCapMs+=performance.now()-c0;
     const t0=performance.now();
     try{
       const results=await readFn(img, readOpts);
       sDet+=results.length;
+      if(results.length) lastHit=performance.now();
       for(const r of results){ if(r && r.bytes && r.bytes.length) handle(Uint8Array.from(r.bytes)); }
     }catch(e){}
-    sDecMs += performance.now()-t0;
-
+    sDecMs+=performance.now()-t0;
     sScans++;
     busy=false;
   }
   report();
-  requestAnimationFrame(scan);
+  if(done){ stopScan(); $('hud').textContent='complete — camera off'; return; }   // stop when file done
+  if(performance.now()-lastHit>IDLE_MS){ stopScan('<span class=warn>No codes for 5s — paused. Tap Resume.</span>'); return; } // idle stop
+  if(scanning) rafId=requestAnimationFrame(scan);
 }
-$('apply').onclick=()=>{ SCAN=Math.max(200,parseInt($('scan').value)||720); canvas.width=SCAN; canvas.height=SCAN; };
+
+async function startScan(){
+  try{
+    v.srcObject=await navigator.mediaDevices.getUserMedia(
+      {video:{facingMode:'environment',width:{ideal:1280},height:{ideal:1280}}});
+    await v.play();
+    scanning=true; busy=false; lastHit=performance.now();
+    $('start').textContent='Stop';
+    rafId=requestAnimationFrame(scan);
+  }catch(e){ $('status').innerHTML='<span class=warn>Camera blocked: '+e.message+'</span>'; }
+}
+
+$('apply').onclick=()=>{ SCAN=Math.max(200,parseInt($('scan').value)||1440); canvas.width=SCAN; canvas.height=SCAN; };
+
+$('start').onclick=()=>{
+  if(done) return;
+  if(scanning) stopScan('<span class=warn>Stopped. Tap Resume to continue.</span>');
+  else startScan();
+};
 
 $('start').onclick=async()=>{
   try{
