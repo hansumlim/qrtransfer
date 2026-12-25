@@ -264,7 +264,7 @@ async function grabWebGL(){
 let RES=1440, methods=[], method=null;
 const TRIES=5;
 function resetMethods(){
-  method=null; 
+  method=null;
   methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas',grab:grabCanvas,ms:[]}];
   if(typeof VideoFrame!=='undefined') methods.unshift({name:'luma',grab:grabLuma,ms:[]});
 }
@@ -386,6 +386,7 @@ let starting=false;
 async function startScan(){
   if(starting) return;
   starting=true;
+  RES=+$('res').value;                           // browsers may restore an earlier choice on reload
   try{
     let stream;
     try{ stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
