@@ -324,6 +324,13 @@ function pickMethod(){
 let sScans=0, sCaps=0, sCapMs=0, sDecMs=0, sDet=0, sLastSeeds=0, sWinStart=performance.now();
 let scanSize='', focusMin=0;
 let sFrames=0;
+function lensName(){                           // what the browser says is really in use, not what was picked
+  const t=v.srcObject&&v.srcObject.getVideoTracks()[0]; if(!t) return '';
+  const z=t.getSettings().zoom;
+  const e=document.createElement('i'); e.textContent=(t.label||'camera')+(z?` · zoom ${z.toFixed(1)}×`:'')+(lensNote?` · ${lensNote}`:'');
+  return e.innerHTML;
+}
+let lensNote='';
 function camFps(){ return (sFrames/((performance.now()-sWinStart)/1000)).toFixed(0); }   // measured, not just requested
 function report(){
   const now=performance.now(), dt=(now-sWinStart)/1000;
@@ -333,6 +340,7 @@ function report(){
         kbs=(Math.max(0,seenSeeds.size-sLastSeeds)*CS/1000/dt).toFixed(1);
   const how=method ? method.name+' ('+methods.map(m=>`${m.name} ${m.med.toFixed(0)}`).join(', ')+')' : 'testing…';
   $('hud').innerHTML=`scans ${(sScans/dt).toFixed(1)}/s · capture ${cap}ms · decode ${ms}ms · <b>codes per scan ${per}</b> · <b>new data ${kbs} KB/s</b>`+
+    `<br><b>${lensName()}</b>`+
     `<br>camera ${v.videoWidth}×${v.videoHeight} @ ${camFps()} fps · scanned at ${scanSize} · ${how}`+
     (focusMin?`<br>lens can't focus closer than ${Math.round(focusMin*100)} cm`:'');
   sFrames=0;
@@ -421,6 +429,7 @@ async function setupControls(track){
   $('zoomBox').style.display=(z&&z.max>z.min)?'block':'none';
   if(z&&z.max>z.min){
     $('zoom').min=z.min; $('zoom').max=Math.min(z.max,5);
+    if(!zoom && z.min<1) zoom=1;                 // combined lenses can start at 0.5x = the ultra-wide
     $('zoom').value=zoom||track.getSettings().zoom||1;
     $('zoomVal').textContent=(+$('zoom').value).toFixed(1)+'×';
     if(zoom) applyZoom();
@@ -435,12 +444,12 @@ function applyZoom(){
 let starting=false;
 async function startScan(){
   if(starting) return;
-  starting=true;
+  starting=true; lensNote='';
   try{
     let stream;
     try{ stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
     catch(e){ if(!camId||e.name==='NotAllowedError') throw e;      // remembered lens is gone
-              camId=''; stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
+              camId=''; lensNote='chosen lens refused, using default'; stream=await navigator.mediaDevices.getUserMedia({video:videoConstraints()}); }
     v.srcObject=stream;
     await v.play();
     await decodersReady;
