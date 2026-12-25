@@ -9,8 +9,9 @@
   #bar{padding:10px;background:#1b1b1b}
   button,input,label{font-size:14px}
   button{padding:8px 16px;margin:4px;cursor:pointer}
-  #stage{background:#fff;display:inline-block;margin-top:8px;padding:0;line-height:0}
-  canvas{display:block}
+  #stage{background:#fff;display:inline-block;vertical-align:top;margin-top:8px;padding:0;line-height:0}
+  canvas{display:block;image-rendering:pixelated}
+  #stage:fullscreen{display:flex;align-items:center;justify-content:center;margin:0;background:#fff;cursor:none}
   #info{padding:6px;color:#9cf}
   .warn{color:#f99}
 </style>
@@ -23,9 +24,11 @@
   <label>fps <input id="fps" type="number" value="12" style="width:48px"></label>
   <button id="go" disabled>Start</button>
   <button id="stop" disabled>Stop</button>
+  <label>layout <select id="grid"><option>3x3</option><option selected>4x3</option><option>5x3</option><option>4x4</option></select></label>
+  <button id="full">Full screen</button>
 </div>
 <div id="info">Pick a file.</div>
-<div id="stage"><canvas id="cv" width="700" height="700"></canvas></div>
+<div id="stage"><canvas id="cv" width="0" height="0"></canvas></div>
 
 <script>
 /* ============================================================
@@ -961,8 +964,8 @@ function precompute(){
   })();
 }
 
-/* ---- playback: shuffled order, GRID x GRID codes per frame ---- */
-const GRID=3, PER=GRID*GRID;        // GRID=2 → 4 codes, GRID=3 → 9 codes
+/* ---- playback: shuffled order, COLS x ROWS codes per frame ---- */
+let COLS=4, ROWS=3, PER=12;          // set by the layout box
 let order=[], op=0, loops=0, last=0, timer=null;
 
 function buildOrder(){
@@ -974,32 +977,59 @@ function buildOrder(){
   op=0;
 }
 
+/* Draw at 1 pixel per module, then enlarge by a whole number of REAL screen pixels.
+   Sizing by devicePixelRatio stops the browser from rescaling (= blurring) the canvas. */
+const small=document.createElement('canvas'), sctx=small.getContext('2d');
+let simg=null, shown=null;
 function drawGrid(qrs){
-  const cv=$('cv'), ctx=cv.getContext('2d'), q=4, n=qrs[0].size, cell=n+q*2;
-  const avail=Math.min(window.innerWidth, window.innerHeight-90);
-  const scale=Math.max(1,Math.floor((avail/GRID)/cell));
-  const px=cell*scale;
-  cv.width=px*GRID; cv.height=px*GRID;
-  ctx.fillStyle='#fff'; ctx.fillRect(0,0,cv.width,cv.height);
-  ctx.fillStyle='#000';
+  shown=qrs;
+  // 4 white modules between codes; 2 at the edge, because the page around it is white too
+  const cv=$('cv'), gap=4, edge=2, n=qrs[0].size, step=n+gap;
+  const W=step*COLS-gap+edge*2, H=step*ROWS-gap+edge*2;
+  if(!simg || simg.width!==W || simg.height!==H){ small.width=W; small.height=H; simg=sctx.createImageData(W,H); }
+  const p=new Uint32Array(simg.data.buffer); p.fill(0xFFFFFFFF);
   qrs.forEach((qr,k)=>{
-    const ox=(k%GRID)*px, oy=Math.floor(k/GRID)*px;
-    for(let y=0;y<qr.size;y++)for(let x=0;x<qr.size;x++)
-      if(qr.getModule(x,y)) ctx.fillRect(ox+(x+q)*scale, oy+(y+q)*scale, scale, scale);
+    const ox=(k%COLS)*step+edge, oy=Math.floor(k/COLS)*step+edge;
+    for(let y=0;y<n;y++){ const row=(oy+y)*W+ox;
+      for(let x=0;x<n;x++) if(qr.modules[y][x]) p[row+x]=0xFF000000; }
   });
+  sctx.putImageData(simg,0,0);
+
+  const dpr=window.devicePixelRatio||1, full=!!document.fullscreenElement;
+  const pad=full?0:16;                               // white border when not in full screen
+  const top=full?0:$('stage').getBoundingClientRect().top+window.scrollY;
+  const aw=(document.documentElement.clientWidth-pad*2)*dpr, ah=(window.innerHeight-top-pad*2)*dpr;
+  // whole-number enlargement is the cleanest, but if it would waste over 8% of the space, fill it instead
+  // (still pure black/white: some squares are just one screen pixel wider than others)
+  const fit=Math.max(1,Math.min(aw/W,ah/H)), whole=Math.floor(fit+0.001);
+  const scale=(whole>=fit*0.92 || (whole===2&&fit<2.5))?whole:fit,   // below 2.5 uneven squares read worse
+        cw=Math.floor(W*scale), ch=Math.floor(H*scale);
+  if(cv.width!==cw || cv.height!==ch){ cv.width=cw; cv.height=ch; }
+  cv.style.width=(cw/dpr)+'px'; cv.style.height=(ch/dpr)+'px';
+  $('stage').style.padding=pad+'px';
+  const ctx=cv.getContext('2d');
+  ctx.imageSmoothingEnabled=false;
+  ctx.drawImage(small,0,0,cv.width,cv.height);
 }
+function redraw(){ if(shown && shown.length===PER) drawGrid(shown); }
+window.addEventListener('resize',redraw);
+document.addEventListener('fullscreenchange',redraw);
+$('full').onclick=()=>$('stage').requestFullscreen().catch(e=>{$('info').textContent='Full screen refused: '+e.message;});
+$('stage').ondblclick=()=>{ if(document.fullscreenElement) document.exitFullscreen(); };
+$('grid').onchange=()=>{ [COLS,ROWS]=$('grid').value.split('x').map(Number); PER=COLS*ROWS; };
+$('grid').onchange();                                 // browsers may restore an earlier choice
 
 $('go').onclick=()=>{
-  if(pool.length<PER){$('info').innerHTML=`<span class=warn>file too small for a ${PER}-up grid</span>`;return;}
+  if(pool.length<PER){$('info').innerHTML=`<span class=warn>file too small for ${PER} codes at once</span>`;return;}
   const fps=Math.max(1,parseInt($('fps').value)||15), period=1000/fps;
   $('go').disabled=true; $('stop').disabled=false; buildOrder(); loops=0; last=0;
   function frame(t){
-    if(t-last>=period){
+    if(t-last>=period-4){          // -4ms: don't slip a whole refresh on timer jitter
       if(op+PER>order.length){buildOrder();loops++;}
       const qrs=[]; for(let i=0;i<PER;i++) qrs.push(pool[order[op+i]]);
       op+=PER; drawGrid(qrs);
       $('info').textContent=`loop ${loops} · fill the camera with all ${PER} codes`;
-      last=t;
+      last=(t-last>2*period)?t:last+period;   // keep the average fps exact
     }
     timer=requestAnimationFrame(frame);
   }
