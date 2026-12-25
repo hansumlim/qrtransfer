@@ -16,6 +16,7 @@
   #fill{height:100%;width:0;background:#3c9}
   #hud{padding:6px;color:#fc9;font-size:13px}
   #out a{color:#9cf;font-size:18px;display:inline-block;margin:12px;word-break:break-all}
+  #shot canvas{max-width:100%}
   .ok{color:#3c9}.warn{color:#f99}
 </style>
 </head>
@@ -25,6 +26,8 @@
 <div id="bar">
   <button id="start">Start camera</button>
   <select id="res"><option>720</option><option>1080</option><option selected>1440</option></select>
+  <select id="how"><option value="">auto</option><option>luma</option><option>webgl</option><option>canvas-cpu</option><option>canvas-gpu</option></select>
+  <button id="snap">Snapshot</button>
   <div><select id="cam" style="display:none"></select></div>
   <div id="zoomBox">zoom <input id="zoom" type="range" step="0.1"> <span id="zoomVal"></span></div>
 </div>
@@ -32,6 +35,7 @@
 <div id="status">Press Start, then fill the picture with the codes. Hold the phone sideways for wide layouts.</div>
 <div id="hud"></div>
 <div id="out"></div>
+<div id="shot"></div>
 
 <script src="zxing-reader.js"></script>
 <script>
@@ -166,7 +170,10 @@ function decoderSetup(self, base){
     } else img=new ImageData(new Uint8ClampedArray(m.buf),m.w,m.h);
     const res=await readFn(img,readOpts), packets=[];
     for(const r of res) if(r && r.bytes && r.bytes.length) packets.push(Uint8Array.from(r.bytes));
-    return { packets, ms:performance.now()-t0 };
+    const out={ packets, ms:performance.now()-t0 };
+    if(m.want){ out.pic=img.data.slice().buffer; out.w=m.w; out.h=m.h;
+      out.marks=res.filter(r=>r&&r.bytes&&r.bytes.length&&r.position).map(r=>['topLeft','topRight','bottomRight','bottomLeft'].map(k=>[r.position[k].x,r.position[k].y])); }
+    return out;
   };
 }
 
@@ -277,12 +284,15 @@ async function grabWebGL(){
   if(err||gl.isContextLost()){ glx=null; throw new Error('WebGL error '+err); }
   return { buf:px.buffer, w, h, kind:'y', offset:0, stride:w };
 }
+let forcedFailed=false, wantPic=false;
 let RES=1440, methods=[], method=null;
 const TRIES=5;
 function resetMethods(){
   method=null; lumaFormat=lumaError='';
   methods=[{name:'webgl',grab:grabWebGL,ms:[]},{name:'canvas-cpu',grab:canvasGrabber(true),ms:[]},{name:'canvas-gpu',grab:canvasGrabber(false),ms:[]}];
   if(typeof VideoFrame!=='undefined') methods.unshift({name:'luma',grab:grabLuma,ms:[]});
+  const only=methods.filter(m=>m.name===$('how').value);
+  if(only.length && !forcedFailed) methods=only;
 }
 const median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
 function looksBlank(m){                        // some browsers hand back empty pixels instead of an error
@@ -299,7 +309,7 @@ async function grab(){
     console.warn('capture method failed:',m.name,e);
     if(m.name==='luma') lumaError=`${e.name}: ${e.message}`.slice(0,120);
     m.fails=(m.fails||0)+1;
-    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length) resetMethods(); }
+    if(m.fails>=3){ methods=methods.filter(x=>x!==m); method=null; if(!methods.length){ const e=lumaError; forcedFailed=true; resetMethods(); lumaError=e; } }
     pickMethod(); return null;
   }
   const ms=performance.now()-t0; sCapMs+=ms; sCaps++;
@@ -357,6 +367,7 @@ async function pump(){
   let shot=null;
   try{ shot=await grab(); } finally { grabbing=false; }
   if(!shot || id!==run){ d.busy=false; return; }
+  if(wantPic){ shot.want=true; wantPic=false; }
   scanSize=shot.w+'×'+shot.h;
   d.run(shot,[shot.buf]).then(r=>{
     d.busy=false;
@@ -364,12 +375,23 @@ async function pump(){
     if(r.err) console.warn('decode',r.err);
     sDecMs+=r.ms; sScans++; sDet+=r.packets.length;
     if(r.packets.length) lastHit=performance.now();
+    if(r.pic) showPic(r);
     for(const p of r.packets) handle(p);
     if(done){ stopScan(); const s=(performance.now()-tFirst)/1000;
       $('hud').textContent=`took ${s.toFixed(1)}s · average ${(containerLen/1000/s).toFixed(1)} KB/s · camera off`; return; }
     pump();
   }).catch(e=>{ d.busy=false; console.warn('decode',e); });
   pump();
+}
+
+/* Snapshot: the exact picture that was scanned, with every code that was read outlined in green */
+function showPic(r){
+  const c=document.createElement('canvas'); c.width=r.w; c.height=r.h;
+  const x=c.getContext('2d'); x.putImageData(new ImageData(new Uint8ClampedArray(r.pic),r.w,r.h),0,0);
+  x.strokeStyle='#0f0'; x.lineWidth=8;
+  for(const m of r.marks){ x.beginPath(); m.forEach(([a,b],i)=>i?x.lineTo(a,b):x.moveTo(a,b)); x.closePath(); x.stroke(); }
+  const t=document.createElement('div'); t.textContent=`Snapshot: ${r.marks.length} codes read (green)`;
+  $('shot').replaceChildren(t,c);
 }
 
 /* ===== camera ===== */
@@ -413,7 +435,7 @@ async function startScan(){
     await v.play();
     await decodersReady;
     try{ await setupControls(stream.getVideoTracks()[0]); }catch(e){ console.warn('controls',e); }
-    resetMethods();
+    forcedFailed=false; resetMethods();
     scanning=true; run++; fresh=false; lastHit=performance.now();
     $('start').textContent='Stop';
     clearInterval(ticker);
@@ -425,6 +447,8 @@ async function startScan(){
 }
 function restart(){ if(scanning){ stopScan(); startScan(); } }
 
+$('how').onchange=restart;
+$('snap').onclick=()=>{ if(scanning) wantPic=true; else $('status').textContent='Start the camera first, then tap Snapshot.'; };
 $('res').onchange=()=>{ RES=+$('res').value; restart(); };
 $('cam').onchange=()=>{ camId=$('cam').value; zoom=0; try{localStorage.setItem('qr-cam',camId);}catch(e){} restart(); };
 $('zoom').oninput=()=>{ zoom=+$('zoom').value; $('zoomVal').textContent=zoom.toFixed(1)+'×'; };
