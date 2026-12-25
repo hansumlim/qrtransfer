@@ -18,7 +18,10 @@
 <body>
 
 <video id="v" playsinline muted autoplay></video>
-<div id="bar"><button id="start">Start camera</button></div>
+<div id="bar">
+  <button id="start">Start camera</button>
+  <input id="scan" type="number" value="720" style="width:70px"><button id="apply">set</button>
+</div>
 <div id="prog"><div id="fill"></div></div>
 <div id="status">Press Start, then aim at the flashing codes.</div>
 <div id="hud" style="padding:6px;color:#fc9;font-size:13px"></div>
@@ -135,7 +138,7 @@ const readFn = Z.readBarcodes || Z.readBarcodesFromImageData;
 const readOpts = { formats:['QRCode'], tryHarder:false, maxNumberOfSymbols:12, maxSymbols:12 };
 
 /* ---- scan: center square, ZXing finds every code in the frame ---- */
-const SCAN=720;
+let SCAN=720;
 const canvas=document.createElement('canvas');
 canvas.width=SCAN; canvas.height=SCAN;
 const ctx=canvas.getContext('2d',{willReadFrequently:true});
@@ -182,6 +185,7 @@ async function scan(){
   report();
   requestAnimationFrame(scan);
 }
+$('apply').onclick=()=>{ SCAN=Math.max(200,parseInt($('scan').value)||720); canvas.width=SCAN; canvas.height=SCAN; };
 
 $('start').onclick=async()=>{
   try{
