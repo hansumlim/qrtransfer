@@ -104,8 +104,8 @@ function finish(){
   let off=0;
   for(let i=0;i<K;i++){const take=Math.min(CS,containerLen-off);container.set(decoded[i].subarray(0,take),off);off+=take;}
   if(crc32(container)!==wantCrc){
-    $('status').innerHTML='<span class=warn>All chunks in, but checksum failed. Retry.</span>';
-    done=false; return; // keep scanning in case a frame was misread
+    $('status').innerHTML='<span class=warn>All chunks in, but checksum failed. Keep aiming.</span>';
+    done=false; return;
   }
   const nameLen=container[0]|(container[1]<<8);
   const name=new TextDecoder().decode(container.subarray(2,2+nameLen));
@@ -118,26 +118,33 @@ function finish(){
 function handle(bytes){
   if(bytes.length<HDR)return;
   const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
-  if(dv.getUint8(0)!==0x51)return;              // not our format
+  if(dv.getUint8(0)!==0x51)return;
   const sid=dv.getUint16(1), clen=dv.getUint32(3),
         k=dv.getUint16(7), cs=dv.getUint16(9),
         crc=dv.getUint32(11), seed=dv.getUint32(15);
-  if(session!==sid) reset(sid,k,cs,clen,crc);   // lock onto first file seen
+  if(session!==sid) reset(sid,k,cs,clen,crc);
   if(done)return;
   const payload=bytes.subarray(HDR, HDR+cs);
-  if(payload.length<cs)return;                   // truncated read
+  if(payload.length<cs)return;
   addPacket(seed,payload.slice());
 }
 
+/* ---- scan: center square, split into 4 quadrants, jsQR each ---- */
+const SCAN=720;
 const canvas=document.createElement('canvas');
+canvas.width=SCAN; canvas.height=SCAN;
 const ctx=canvas.getContext('2d',{willReadFrequently:true});
 function scan(){
   if(v.readyState===v.HAVE_ENOUGH_DATA){
-    canvas.width=v.videoWidth; canvas.height=v.videoHeight;
-    ctx.drawImage(v,0,0,canvas.width,canvas.height);
-    const img=ctx.getImageData(0,0,canvas.width,canvas.height);
-    const r=jsQR(img.data,img.width,img.height,{inversionAttempts:"dontInvert"});
-    if(r && r.binaryData && r.binaryData.length) handle(Uint8Array.from(r.binaryData));
+    const s=Math.min(v.videoWidth,v.videoHeight);
+    const sx=(v.videoWidth-s)/2, sy=(v.videoHeight-s)/2;
+    ctx.drawImage(v, sx,sy,s,s, 0,0,SCAN,SCAN);
+    const H=SCAN/2;
+    for(let qy=0;qy<2;qy++)for(let qx=0;qx<2;qx++){
+      const img=ctx.getImageData(qx*H,qy*H,H,H);
+      const r=jsQR(img.data,H,H,{inversionAttempts:"dontInvert"});
+      if(r && r.binaryData && r.binaryData.length) handle(Uint8Array.from(r.binaryData));
+    }
   }
   requestAnimationFrame(scan);
 }
